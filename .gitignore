@@ -1,0 +1,15 @@
+.env
+.env.*
+*.pem
+*.key
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+kubeconfig*
+__pycache__/
+.venv/
+node_modules/
+.DS_Store
+.claude/settings.local.json
+.archify/
