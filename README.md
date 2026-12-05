@@ -10,3 +10,4 @@ Work in progress. Started 2026-12-04.
 ## How to run
 
 ## What broke and what I would do differently
+- Image without the `USER` line: the container ran as `uid=0(root)` and could write to `/app`. With `USER 10001`, `id` shows `uid=10001` and the write fails with `Permission denied`. A Dockerfile runs as root unless it says otherwise.
