@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -8,7 +9,20 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_
 
 SERVICE_NAME = "k8s-gitops-lab"
 APP_VERSION = os.getenv("APP_VERSION", "dev")
-STARTUP_DELAY_SECONDS = float(os.getenv("STARTUP_DELAY_SECONDS", "0"))
+KNOWN_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+def parse_startup_delay(raw: str | None) -> float:
+    try:
+        delay = float(raw or "0")
+    except ValueError:
+        delay = math.nan
+    if not math.isfinite(delay):
+        raise ValueError(f"STARTUP_DELAY_SECONDS must be a finite number, got {raw!r}")
+    return delay
+
+
+STARTUP_DELAY_SECONDS = parse_startup_delay(os.getenv("STARTUP_DELAY_SECONDS"))
 
 REQUEST_COUNT = Counter(
     "http_requests_total",
@@ -34,17 +48,21 @@ async def lifespan(app: FastAPI):
     if not app.state.ready:
         warm_up = asyncio.create_task(become_ready_after_delay(app))
     yield
-    app.state.ready = False
     if warm_up:
         warm_up.cancel()
 
 
 app = FastAPI(title=SERVICE_NAME, lifespan=lifespan)
+app.state.ready = False
 
 
 def route_template(request: Request) -> str:
     route = request.scope.get("route")
     return route.path if route else "unmatched"
+
+
+def method_label(request: Request) -> str:
+    return request.method if request.method in KNOWN_METHODS else "OTHER"
 
 
 @app.middleware("http")
@@ -57,8 +75,9 @@ async def record_metrics(request: Request, call_next):
         return response
     finally:
         path = route_template(request)
-        REQUEST_COUNT.labels(request.method, path, str(status)).inc()
-        REQUEST_DURATION.labels(request.method, path).observe(time.perf_counter() - started)
+        method = method_label(request)
+        REQUEST_COUNT.labels(method, path, str(status)).inc()
+        REQUEST_DURATION.labels(method, path).observe(time.perf_counter() - started)
 
 
 @app.get("/")
