@@ -163,11 +163,156 @@ Each level catches faults that the level before it cannot see. Test each fault a
 |---|---|---|---|
 | Unit and API tests | Does the code return the right answers? | pytest + TestClient | 1 (done) |
 | Container smoke test | Does the real image start and answer? | `docker run` + `curl` | 1 (by hand), 6 (automated) |
-| Chart checks | Is the Helm chart valid? | `helm lint`, `helm template`, kubeconform | 2 |
-| Cluster test | Does it run in Kubernetes with probes and scaling? | kind + `kubectl` | 3 |
+| Chart checks | Is the Helm chart valid? | `helm lint`, `helm template`, kubeconform | 2 (done) |
+| Cluster test | Does it run in Kubernetes with probes and scaling? | kind + `kubectl` | 3 (done) |
 | Load test | Does it scale under traffic? | k6 or hey | 3 (optional) |
 | Lint and format | Is the code clean and consistent? | ruff | 6 |
 | Coverage | Which lines did no test run? | pytest-cov | 6 |
 | Dockerfile lint | Does the Dockerfile follow good practice? | hadolint | 6 |
 | Image scan | Do the packages have known vulnerabilities? | Trivy | 6 |
 | Infrastructure checks | Is the Terraform valid and safe? | `terraform validate`, `plan`, tflint, checkov | 7 |
+
+## 10. The chart (`charts/app/`)
+
+The chart creates three objects: a Deployment, a Service, and a HorizontalPodAutoscaler (HPA).
+
+### Requests and limits
+
+| | Request | Limit |
+|---|---|---|
+| Meaning | The amount that the Pod reserves. | The maximum that the container can use. |
+| Who uses it | The scheduler, to select a node. The HPA, as the base for its percent. | The kubelet and the Linux kernel. |
+| CPU above the number | Permitted when the node has free CPU. | The kernel slows the container (throttling). No restart. |
+| Memory above the number | Permitted, but the Pod is a candidate for eviction when the node has no free memory. | The kernel stops the container (`OOMKilled`). The kubelet restarts it. |
+| ECS equivalent | `memoryReservation` and `cpu` of the task | `memory` (hard limit) of the task |
+
+The chart sets a CPU request, a memory request, and a memory limit. It sets no CPU limit. A CPU limit slows the app during short peaks, also when the node has free CPU. The CPU request already gives each Pod its fair share. Memory is different: a container cannot give memory back, so a limit protects the node.
+
+### The HPA
+
+- The CPU percent of the HPA is a percent of the CPU **request**, not of the limit and not of the node.
+- Formula: `desired replicas = ceil(current replicas x current percent / target percent)`.
+- Example: 2 Pods use 140m each. The request is 100m and the target is 70%. The result is `ceil(2 x 140 / 70) = 4` Pods.
+- Without a CPU request, the HPA shows `<unknown>` and does not scale.
+- The HPA reads CPU use from metrics-server. kind does not install metrics-server by default.
+- ECS equivalent: target tracking on `ECSServiceAverageCPUUtilization`.
+
+When the HPA is on, the Deployment template does not render `replicas`. Two owners of one field cause a conflict: each `helm upgrade` or ArgoCD sync would set the count back to the chart value, and the HPA would change it again.
+
+### Clean drain with `preStop`
+
+When a Pod is deleted, two actions start at the same time: the kubelet stops the container, and the Service removes the Pod from its endpoints. The removal takes a moment to reach each node. A request can arrive at a container that is already closed.
+
+| Order | Action |
+|---|---|
+| 1 | The Pod is marked as terminating. The endpoint removal starts. |
+| 2 | The `preStop` hook runs: sleep 5 seconds. The app still serves requests. |
+| 3 | The kubelet sends `SIGTERM`. uvicorn completes the open requests and stops. |
+| 4 | If the container still runs after `terminationGracePeriodSeconds` (30), the kubelet sends `SIGKILL`. |
+
+The 30 seconds include the `preStop` time. ECS equivalent: the deregistration delay of the target group, and `stopTimeout` of the container.
+
+### Security context
+
+| Setting | Effect |
+|---|---|
+| `runAsNonRoot: true`, `runAsUser: 10001` | The kubelet refuses to start a container that runs as root. |
+| `allowPrivilegeEscalation: false` | The process cannot get more rights than its parent. |
+| `readOnlyRootFilesystem: true` | The container cannot write to its filesystem. An attacker cannot add a file. |
+| `capabilities.drop: [ALL]` | The process has no special kernel rights. |
+| `seccompProfile: RuntimeDefault` | The container runtime blocks dangerous system calls. |
+
+### Other chart decisions
+
+- The image tag is `.Chart.AppVersion` unless `image.tag` is set. One number gives the image tag, the `APP_VERSION` variable, and the version label.
+- `STARTUP_DELAY_SECONDS` is rendered only when the value is set and is not `0`. An empty value never reaches the app.
+- The selector labels (`name`, `instance`) do not contain the version. A Deployment selector cannot change after creation, so it must not contain a value that changes with each release.
+- The probes use the port name `http`, not the number. The number is in one place only.
+
+## 11. The cluster (`kind/`)
+
+### kind and kubectl
+
+kind runs real Kubernetes in Docker containers. Each node is one container. The API server, the scheduler, and the kubelet are the same software that runs on EKS. kind is for local work, tests, and CI, not for production.
+
+`kubectl` is the command-line client of the Kubernetes API server. It reads, creates, changes, and deletes objects. The kubeconfig file holds a list of clusters, and the current context selects the cluster that gets the commands. Helm uses the same kubeconfig.
+
+```mermaid
+flowchart LR
+  K["kubectl"] --> C["kubeconfig: current context"]
+  H["helm"] --> C
+  C -->|"context kind-gitops-lab"| A1["API server in kind"]
+  C -.->|"other context"| A2["API server on EKS"]
+```
+
+### From the image to running Pods
+
+```mermaid
+flowchart LR
+  B["1. docker build"] --> I["Image on the workstation"]
+  I -->|"2. kind load docker-image"| N["Image in containerd on each node"]
+  H["3. helm install"] -->|"Deployment, Service, HPA"| A["API server"]
+  A --> S["Scheduler selects a worker"]
+  S --> KL["kubelet on the worker"]
+  KL -->|"image is local, no pull"| CT["containerd starts the container"]
+  N -.-> CT
+```
+
+`kind load` is a local shortcut. In production the kubelet pulls the image from a registry. `pullPolicy: IfNotPresent` tells the kubelet to use the local copy.
+
+### What the chart creates in the cluster
+
+```mermaid
+flowchart TB
+  HPA["HPA: min 2, max 5, target 70% CPU"] -->|"sets the replica count"| D["Deployment"]
+  D -->|"owns"| RS["ReplicaSet (name ends with the hash of the Pod template)"]
+  RS --> P1["Pod on worker 1"]
+  RS --> P2["Pod on worker 2"]
+  U["Request"] --> SVC["Service: one stable address, port 80"]
+  SVC --> ES["EndpointSlice: addresses of the ready Pods, port 8000"]
+  ES --> P1
+  ES --> P2
+```
+
+| Term | Definition |
+|---|---|
+| ReplicaSet | The object that keeps the Pod count. A Deployment creates one ReplicaSet for each version of the Pod template. |
+| EndpointSlice | The list of Pod addresses behind a Service. Only ready Pods are in it. |
+| DaemonSet | A workload that runs one Pod on each node. Examples: `kube-proxy` and the network plugin. |
+| metrics-server | The part that reads CPU and memory use from the kubelet on each node and gives it to the HPA and to `kubectl top`. |
+| Reconcile loop | A controller compares the wanted state with the real state, again and again, and corrects the difference. |
+
+### Rolling update
+
+| Idea | ECS | Kubernetes |
+|---|---|---|
+| The unit that runs | Task | Pod |
+| The versioned template | Task definition revision | Pod template (its hash names the ReplicaSet) |
+| Start states | `PROVISIONING`, `PENDING`, `RUNNING` | `Pending`, `ContainerCreating`, `Running` |
+| Ready for traffic | The ALB target is healthy | The readiness probe passes |
+| Extra capacity during the update | `maximumPercent` | `maxSurge` (default 25%, rounded up) |
+| Minimum capacity during the update | `minimumHealthyPercent` | `maxUnavailable` (default 25%, rounded down) |
+| Automatic rollback on a bad release | Deployment circuit breaker | Not built in. The rollout stops and waits for a tool or a person. |
+
+With 2 replicas, the defaults give at most 1 extra Pod and never fewer than 2 ready Pods. The Deployment removes an old Pod only after a new Pod is ready. For this reason a release that cannot start does not cause an outage.
+
+A rollback uses the old ReplicaSet again, because the same Pod template gives the same hash. Helm adds a new revision for a rollback. The history only grows.
+
+### Two causes of a restart
+
+| | Liveness failure | Out-of-memory kill |
+|---|---|---|
+| Who acts | The kubelet, after 3 failed checks | The Linux kernel, at once |
+| Evidence in `kubectl describe pod` | The event `Liveness probe failed` | `Last State: Terminated`, `Reason: OOMKilled`, `Exit Code: 137` |
+
+`CrashLoopBackOff` is not a cause. It says that the container stops again and again, and that the kubelet waits longer before each new start. The cause is in `Last State` and in the logs.
+
+### Diagnosis order
+
+| # | Command | Question |
+|---|---|---|
+| 1 | `kubectl get pods` | Which Pod is unhealthy, and what is its status? |
+| 2 | `kubectl describe pod <name>` | Why? Read `State`, `Last State`, and `Events`. |
+| 3 | `kubectl logs <name> --previous` | What did the app say before it stopped? |
+| 4 | `kubectl rollout status deployment/<name>` | Is a rollout in progress or stopped? |
+| 5 | `helm history <release>` and `helm get values <release>` | What changed in the release? |
