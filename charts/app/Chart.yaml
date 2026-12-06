@@ -1,0 +1,7 @@
+apiVersion: v2
+name: app
+description: FastAPI service with health, readiness, and metrics endpoints
+type: application
+kubeVersion: ">=1.30.0-0"
+version: 0.1.0
+appVersion: "0.1.0"
